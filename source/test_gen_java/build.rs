@@ -82,7 +82,7 @@ fn main() {
         bindings.insert("Foo".to_string(), anon("bar_baz", "x").with_metadata(serde_json::json!({
             "for": "external tooling"
         })));
-        bindings.insert("FooBar".to_string(), anon("baz", "y"));
+        bindings.insert("FooBar".to_string(), anon("qux", "y"));
         return schemask::latest::SchemaskV1 {
             bindings: bindings,
             default: Some("Event".to_string()),

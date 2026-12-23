@@ -12,16 +12,6 @@ use {
     },
 };
 
-/// Does all things with schemask schemas.
-#[derive(Aargvark)]
-pub struct Args {
-    command: Command,
-}
-
-fn check(schema: &Schemask) -> Result<(), loga::Error> {
-    return schemask::check_schema(schema).map_err(|e| loga::err(format!("Schema is not well formed:\n{}", e)));
-}
-
 #[derive(Aargvark)]
 #[vark(break_help)]
 pub enum Command {
@@ -87,6 +77,17 @@ pub struct CommandValidateSchema {
 
 fn main() {
     match (|| {
+        fn check(schema: &Schemask) -> Result<(), loga::Error> {
+            return schemask::check_schema(
+                schema,
+            ).map_err(|e| loga::err(format!("Schema is not well formed:\n{}", e)));
+        }
+
+        #[derive(Aargvark)]
+        struct Args {
+            command: Command,
+        }
+
         ta_return!((), loga::Error);
         match vark::<Args>().command {
             Command::ValidateSchema(c) => {

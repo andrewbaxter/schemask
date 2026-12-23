@@ -79,7 +79,7 @@ mod tests {
             ("Shape", r#""circle""#),
             ("Shape", r#"{"circle":{"radius":2,"x":1}}"#),
             ("Foo", r#"{"bar_baz":{"y":2}}"#),
-            ("FooBar", r#"{"baz":{"x":1}}"#),
+            ("FooBar", r#"{"qux":{"x":1}}"#),
         ] {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(input) {
                 assert!(
@@ -153,7 +153,7 @@ mod tests {
             ("Shape", r#"{"circle":{"radius":2}}"#, r#"{"circle":{"radius":2.0}}"#),
             ("Shape", r#"{"named":"box"}"#, r#"{"named":"box"}"#),
             ("Foo", r#"{"bar_baz":{"x":1}}"#, r#"{"bar_baz":{"x":1}}"#),
-            ("FooBar", r#"{"baz":{"y":2}}"#, r#"{"baz":{"y":2}}"#),
+            ("FooBar", r#"{"qux":{"y":2}}"#, r#"{"qux":{"y":2}}"#),
         ] {
             schemask::validate(
                 &schema,

@@ -90,10 +90,10 @@ mod tests {
             }
         })).unwrap();
         assert_eq!(decoded.metadata(), Some(&json!([1, 2])));
-        let Maskoid::Option(MaskoidElement { element: inner, .. }) = &decoded else {
+        let Maskoid::Option(el) = &decoded else {
             panic!()
         };
-        assert!(matches!(**inner, Maskoid::String(_)));
+        assert!(matches!(*el.element, Maskoid::String(_)));
         for m in [
             Maskoid::any(),
             Maskoid::const_string("x"),
@@ -573,59 +573,6 @@ impl<T: Maskoidy> Maskoidy for Vec<T> {
 }
 
 pub fn check_schema(schema: &SchemaskV1) -> Result<(), Invalid> {
-    fn walk(
-        schema: &SchemaskV1,
-        maskoid: &Maskoid,
-        path: &mut Vec<PathSegment>,
-        errors: &mut Vec<ValidationError>,
-    ) {
-        match maskoid {
-            Maskoid::Any(_) |
-            Maskoid::Bool(_) |
-            Maskoid::ConstString(_) |
-            Maskoid::Float(_) |
-            Maskoid::Int(_) |
-            Maskoid::Null(_) |
-            Maskoid::String(_) => {
-            },
-            Maskoid::Ref(MaskoidRef { name, .. }) => {
-                if !schema.bindings.contains_key(name) {
-                    errors.push(ValidationError {
-                        path: path.clone(),
-                        message: format!("Ref to undefined binding '{}'", name),
-                    });
-                }
-            },
-            Maskoid::List(MaskoidElement { element: inner, .. }) |
-            Maskoid::Option(MaskoidElement { element: inner, .. }) |
-            Maskoid::Set(MaskoidElement { element: inner, .. }) |
-            Maskoid::StringMap(MaskoidElement { element: inner, .. }) => {
-                walk(schema, inner, path, errors);
-            },
-            Maskoid::Record(m) => {
-                for (k, f) in &m.fields {
-                    path.push(PathSegment::Key(k.clone()));
-                    walk(schema, &f.maskoid, path, errors);
-                    path.pop();
-                }
-            },
-            Maskoid::TaggedUnion(m) => {
-                for (k, f) in &m.variants {
-                    path.push(PathSegment::Key(k.clone()));
-                    walk(schema, &f.maskoid, path, errors);
-                    path.pop();
-                }
-            },
-            Maskoid::Tuple(m) => {
-                for (i, f) in m.elements.iter().enumerate() {
-                    path.push(PathSegment::Index(i));
-                    walk(schema, &f.maskoid, path, errors);
-                    path.pop();
-                }
-            },
-        }
-    }
-
     let mut errors = vec![];
     if let Some(default) = &schema.default {
         if !schema.bindings.contains_key(default) {
@@ -636,6 +583,56 @@ pub fn check_schema(schema: &SchemaskV1) -> Result<(), Invalid> {
         }
     }
     for (name, maskoid) in &schema.bindings {
+        fn walk(
+            schema: &SchemaskV1,
+            maskoid: &Maskoid,
+            path: &mut Vec<PathSegment>,
+            errors: &mut Vec<ValidationError>,
+        ) {
+            match maskoid {
+                Maskoid::Any(_) |
+                Maskoid::Bool(_) |
+                Maskoid::ConstString(_) |
+                Maskoid::Float(_) |
+                Maskoid::Int(_) |
+                Maskoid::Null(_) |
+                Maskoid::String(_) => {
+                },
+                Maskoid::Ref(r) => {
+                    if !schema.bindings.contains_key(&r.name) {
+                        errors.push(ValidationError {
+                            path: path.clone(),
+                            message: format!("Ref to undefined binding '{}'", &r.name),
+                        });
+                    }
+                },
+                Maskoid::List(el) | Maskoid::Option(el) | Maskoid::Set(el) | Maskoid::StringMap(el) => {
+                    walk(schema, &el.element, path, errors);
+                },
+                Maskoid::Record(m) => {
+                    for (k, f) in &m.fields {
+                        path.push(PathSegment::Key(k.clone()));
+                        walk(schema, &f.maskoid, path, errors);
+                        path.pop();
+                    }
+                },
+                Maskoid::TaggedUnion(m) => {
+                    for (k, f) in &m.variants {
+                        path.push(PathSegment::Key(k.clone()));
+                        walk(schema, &f.maskoid, path, errors);
+                        path.pop();
+                    }
+                },
+                Maskoid::Tuple(m) => {
+                    for (i, f) in m.elements.iter().enumerate() {
+                        path.push(PathSegment::Index(i));
+                        walk(schema, &f.maskoid, path, errors);
+                        path.pop();
+                    }
+                },
+            }
+        }
+
         let mut path = vec![PathSegment::Key(name.clone())];
         walk(schema, maskoid, &mut path, &mut errors);
     }
@@ -934,6 +931,23 @@ pub fn match_maskoid(
     path: &mut Vec<PathSegment>,
     errors: &mut Vec<ValidationError>,
 ) {
+    fn type_name(v: &serde_json::Value) -> &'static str {
+        return match v {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "bool",
+            serde_json::Value::Number(n) => {
+                if n.is_i64() || n.is_u64() {
+                    "int"
+                } else {
+                    "float"
+                }
+            },
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        };
+    }
+
     match maskoid {
         Maskoid::Null(_) => {
             if !data.is_null() {
@@ -951,19 +965,19 @@ pub fn match_maskoid(
                 });
             }
         },
-        Maskoid::ConstString(MaskoidConstString { value, .. }) => {
+        Maskoid::ConstString(cs) => {
             match data.as_str() {
-                Some(s) if s == value => { },
+                Some(s) if s == &cs.value => { },
                 Some(s) => {
                     errors.push(ValidationError {
                         path: path.clone(),
-                        message: format!("Expected string {:?}, got {:?}", value, s),
+                        message: format!("Expected string {:?}, got {:?}", &cs.value, s),
                     });
                 },
                 None => {
                     errors.push(ValidationError {
                         path: path.clone(),
-                        message: format!("Expected string {:?}, got {}", value, type_name(data)),
+                        message: format!("Expected string {:?}, got {}", &cs.value, type_name(data)),
                     });
                 },
             }
@@ -997,27 +1011,27 @@ pub fn match_maskoid(
             }
         },
         Maskoid::Any(_) => { },
-        Maskoid::Ref(MaskoidRef { name, .. }) => {
-            match schema.bindings.get(name) {
+        Maskoid::Ref(r) => {
+            match schema.bindings.get(&r.name) {
                 Some(inner) => {
                     match_maskoid(schema, inner, data, path, errors);
                 },
                 None => {
                     errors.push(ValidationError {
                         path: path.clone(),
-                        message: format!("Ref to undefined binding '{}'", name),
+                        message: format!("Ref to undefined binding '{}'", &r.name),
                     });
                 },
             }
         },
-        Maskoid::Option(MaskoidElement { element: inner, .. }) => {
+        Maskoid::Option(el) => {
             if !data.is_null() {
                 // Nested options are encoded as {"element": ...} per spec
-                if matches!(inner.as_ref(), Maskoid::Option(_)) {
+                if matches!(el.element.as_ref(), Maskoid::Option(_)) {
                     match data.as_object() {
                         Some(obj) if obj.len() == 1 && obj.contains_key("value") => {
                             path.push(PathSegment::Key("value".to_string()));
-                            match_maskoid(schema, inner, obj.get("value").unwrap(), path, errors);
+                            match_maskoid(schema, &el.element, obj.get("value").unwrap(), path, errors);
                             path.pop();
                         },
                         Some(obj) => {
@@ -1040,16 +1054,16 @@ pub fn match_maskoid(
                         },
                     }
                 } else {
-                    match_maskoid(schema, inner, data, path, errors);
+                    match_maskoid(schema, &el.element, data, path, errors);
                 }
             }
         },
-        Maskoid::Set(MaskoidElement { element: inner, .. }) => {
+        Maskoid::Set(el) => {
             match data.as_array() {
                 Some(arr) => {
                     for (i, elem) in arr.iter().enumerate() {
                         path.push(PathSegment::Index(i));
-                        match_maskoid(schema, inner, elem, path, errors);
+                        match_maskoid(schema, &el.element, elem, path, errors);
                         path.pop();
                     }
                     let mut first_seen_at = std::collections::HashMap::new();
@@ -1077,12 +1091,12 @@ pub fn match_maskoid(
                 },
             }
         },
-        Maskoid::List(MaskoidElement { element: inner, .. }) => {
+        Maskoid::List(el) => {
             match data.as_array() {
                 Some(arr) => {
                     for (i, elem) in arr.iter().enumerate() {
                         path.push(PathSegment::Index(i));
-                        match_maskoid(schema, inner, elem, path, errors);
+                        match_maskoid(schema, &el.element, elem, path, errors);
                         path.pop();
                     }
                 },
@@ -1094,12 +1108,12 @@ pub fn match_maskoid(
                 },
             }
         },
-        Maskoid::StringMap(MaskoidElement { element: inner, .. }) => {
+        Maskoid::StringMap(el) => {
             match data.as_object() {
                 Some(obj) => {
                     for (k, v) in obj {
                         path.push(PathSegment::Key(k.clone()));
-                        match_maskoid(schema, inner, v, path, errors);
+                        match_maskoid(schema, &el.element, v, path, errors);
                         path.pop();
                     }
                 },
@@ -1343,23 +1357,6 @@ impl<T: Serialize> Serialize for SOption<T> {
 #[serde(deny_unknown_fields)]
 struct SOptionRepr<T> {
     value: Option<T>,
-}
-
-fn type_name(v: &serde_json::Value) -> &'static str {
-    return match v {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "bool",
-        serde_json::Value::Number(n) => {
-            if n.is_i64() || n.is_u64() {
-                "int"
-            } else {
-                "float"
-            }
-        },
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    };
 }
 
 /// This is the main method for checking data against a schema. If the data is

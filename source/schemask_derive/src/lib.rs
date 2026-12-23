@@ -22,107 +22,314 @@ use {
     },
 };
 
-fn apply_desc(expr: TokenStream2, desc: Option<&str>) -> TokenStream2 {
-    return match desc {
-        None => expr,
-        Some(d) => quote!{
-            (#expr).with_description(#d)
-        },
-    };
-}
-
-fn check_field_attrs(field: &syn::Field) -> Option<TokenStream2> {
-    if is_skipped(field) {
-        return None;
-    }
-    let target: &dyn quote::ToTokens = match &field.ident {
-        Some(i) => i,
-        None => &field.ty,
-    };
-    for key in ["skip_serializing", "skip_deserializing", "flatten", "with", "serialize_with", "deserialize_with"] {
-        if serde_has(&field.attrs, key) {
-            return Some(
-                syn::Error::new_spanned(
-                    target,
-                    format!(
-                        "Maskoidy does not support #[serde({})]: the serialized shape is not derivable from the field",
-                        key
-                    ),
-                ).to_compile_error(),
-            );
-        }
-    }
-    let is_option = match &field.ty {
-        Type::Path(p) => p.path.segments.last().map(|s| s.ident == "Option").unwrap_or(false),
-        _ => false,
-    };
-    if serde_has(&field.attrs, "skip_serializing_if") && !is_option {
-        return Some(
-            syn::Error::new_spanned(
-                target,
-                "Maskoidy only supports #[serde(skip_serializing_if)] on Option fields, which may be omitted; other fields are required",
-            ).to_compile_error(),
-        );
-    }
-    return check_type(&field.ty, false).map(|e| e.to_compile_error());
-}
-
-fn check_type(ty: &Type, in_option: bool) -> Option<syn::Error> {
-    let Type::Path(p) = ty else {
-        return match ty {
-            Type::Reference(r) => check_type(&r.elem, in_option),
-            Type::Array(a) => check_type(&a.elem, false),
-            Type::Slice(s) => check_type(&s.elem, false),
-            Type::Paren(p) => check_type(&p.elem, in_option),
-            Type::Group(g) => check_type(&g.elem, in_option),
-            Type::Tuple(t) => t.elems.iter().find_map(|e| check_type(e, false)),
-            _ => None,
-        };
-    };
-    let Some(last) = p.path.segments.last() else {
-        return None;
-    };
-    let name = last.ident.to_string();
-    let is_option = name == "Option";
-    let is_soption = name == "SOption";
-    if is_option && in_option {
-        return Some(
-            syn::Error::new_spanned(
-                ty,
-                "Option<Option<T>> is ambiguous in serde (None and Some(None) both serialize as null); use Option<SOption<T>> instead",
-            ),
-        );
-    }
-    if is_soption && !in_option {
-        return Some(
-            syn::Error::new_spanned(
-                ty,
-                "SOption<T> only has the right shape directly inside an Option (or another SOption); write Option<SOption<T>>",
-            ),
-        );
-    }
-    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
-        return None;
-    };
-    let transparent = matches!(name.as_str(), "Box" | "Rc" | "Arc" | "Cow");
-    for arg in &args.args {
-        if let syn::GenericArgument::Type(t) = arg {
-            if let Some(e) = check_type(t, if transparent {
-                in_option
-            } else {
-                is_option || is_soption
-            }) {
-                return Some(e);
-            }
-        }
-    }
-    return None;
-}
-
 #[proc_macro_derive(Maskoidy)]
 pub fn derive_schematize(input: TokenStream) -> TokenStream {
+    fn unraw(ident: &syn::Ident) -> String {
+        let s = ident.to_string();
+        return s.strip_prefix("r#").unwrap_or(&s).to_string();
+    }
+
+    fn type_to_maskoid(ty: &Type, schemask_path: &TokenStream2) -> TokenStream2 {
+        return quote!{
+            <#ty as #schemask_path:: Maskoidy >:: maskoid(seen, bindings)
+        };
+    }
+
+    fn serde_value(attrs: &[Attribute], key: &str) -> Option<String> {
+        for attr in attrs {
+            if !attr.path().is_ident("serde") {
+                continue;
+            }
+            let syn::Meta::List(list) = &attr.meta else {
+                continue;
+            };
+            let toks: Vec<TokenTree> = list.tokens.clone().into_iter().collect();
+            for (i, tok) in toks.iter().enumerate() {
+                fn lit_str_value(tt: &TokenTree) -> Option<String> {
+                    let TokenTree::Literal(l) = tt else {
+                        return None;
+                    };
+                    let s = l.to_string();
+                    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+                        return Some(s[1 .. s.len() - 1].to_string());
+                    }
+                    return None;
+                }
+
+                let TokenTree::Ident(ident) = tok else {
+                    continue;
+                };
+                if ident != key {
+                    continue;
+                }
+                if let (Some(TokenTree::Punct(p)), Some(v)) = (toks.get(i + 1), toks.get(i + 2)) {
+                    if p.as_char() == '=' {
+                        if let Some(s) = lit_str_value(v) {
+                            return Some(s);
+                        }
+                    }
+                }
+                if let Some(TokenTree::Group(g)) = toks.get(i + 1) {
+                    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                    for want in ["serialize", "deserialize"] {
+                        for (j, t) in inner.iter().enumerate() {
+                            let TokenTree::Ident(id) = t else {
+                                continue;
+                            };
+                            if id != want {
+                                continue;
+                            }
+                            if let (Some(TokenTree::Punct(p)), Some(v)) = (inner.get(j + 1), inner.get(j + 2)) {
+                                if p.as_char() == '=' {
+                                    if let Some(s) = lit_str_value(v) {
+                                        return Some(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    fn serde_has(attrs: &[Attribute], key: &str) -> bool {
+        for attr in attrs {
+            if !attr.path().is_ident("serde") {
+                continue;
+            }
+            let syn::Meta::List(list) = &attr.meta else {
+                continue;
+            };
+            for tok in list.tokens.clone() {
+                if let TokenTree::Ident(ident) = tok {
+                    if ident == key {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum RenameRule {
+        Camel,
+        Kebab,
+        Lower,
+        None,
+        Pascal,
+        ScreamingKebab,
+        ScreamingSnake,
+        Snake,
+        Upper,
+    }
+
+    impl RenameRule {
+        fn apply_to_field(&self, field: &str) -> String {
+            return match self {
+                RenameRule::None | RenameRule::Lower | RenameRule::Snake => field.to_string(),
+                RenameRule::Upper | RenameRule::ScreamingSnake => field.to_ascii_uppercase(),
+                RenameRule::Pascal => {
+                    let mut out = String::new();
+                    let mut capitalize = true;
+                    for ch in field.chars() {
+                        if ch == '_' {
+                            capitalize = true;
+                        } else if capitalize {
+                            out.push(ch.to_ascii_uppercase());
+                            capitalize = false;
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                    out
+                },
+                RenameRule::Camel => {
+                    let pascal = RenameRule::Pascal.apply_to_field(field);
+                    pascal[..1].to_ascii_lowercase() + &pascal[1..]
+                },
+                RenameRule::Kebab => field.replace('_', "-"),
+                RenameRule::ScreamingKebab => field.to_ascii_uppercase().replace('_', "-"),
+            };
+        }
+
+        fn apply_to_variant(&self, variant: &str) -> String {
+            return match self {
+                RenameRule::None | RenameRule::Pascal => variant.to_string(),
+                RenameRule::Lower => variant.to_ascii_lowercase(),
+                RenameRule::Upper => variant.to_ascii_uppercase(),
+                RenameRule::Camel => variant[..1].to_ascii_lowercase() + &variant[1..],
+                RenameRule::Snake => {
+                    let mut out = String::new();
+                    for (i, ch) in variant.char_indices() {
+                        if i > 0 && ch.is_uppercase() {
+                            out.push('_');
+                        }
+                        out.extend(ch.to_lowercase());
+                    }
+                    out
+                },
+                RenameRule::ScreamingSnake => RenameRule::Snake.apply_to_variant(variant).to_ascii_uppercase(),
+                RenameRule::Kebab => RenameRule::Snake.apply_to_variant(variant).replace('_', "-"),
+                RenameRule::ScreamingKebab => RenameRule::ScreamingSnake.apply_to_variant(variant).replace('_', "-"),
+            };
+        }
+    }
+
+    fn rename_rule(attrs: &[Attribute], key: &str) -> RenameRule {
+        return serde_value(attrs, key).and_then(|s| Some(match s.as_str() {
+            "lowercase" => RenameRule::Lower,
+            "UPPERCASE" => RenameRule::Upper,
+            "PascalCase" => RenameRule::Pascal,
+            "camelCase" => RenameRule::Camel,
+            "snake_case" => RenameRule::Snake,
+            "SCREAMING_SNAKE_CASE" => RenameRule::ScreamingSnake,
+            "kebab-case" => RenameRule::Kebab,
+            "SCREAMING-KEBAB-CASE" => RenameRule::ScreamingKebab,
+            _ => return None,
+        })).unwrap_or(RenameRule::None);
+    }
+
+    fn is_skipped(field: &syn::Field) -> bool {
+        return serde_has(&field.attrs, "skip");
+    }
+
+    fn field_key(field: &syn::Field, rule: RenameRule) -> String {
+        return serde_value(
+            &field.attrs,
+            "rename",
+        ).unwrap_or_else(|| rule.apply_to_field(&unraw(field.ident.as_ref().unwrap())));
+    }
+
+    fn extract_doc(attrs: &[Attribute]) -> Option<String> {
+        let lines: Vec<String> = attrs.iter().filter_map(|attr| {
+            if !attr.path().is_ident("doc") {
+                return None;
+            }
+            if let syn::Meta::NameValue(nv) = &attr.meta {
+                if let syn::Expr::Lit(expr_lit) = &nv.value {
+                    if let syn::Lit::Str(s) = &expr_lit.lit {
+                        return Some(s.value().trim().to_string());
+                    }
+                }
+            }
+            return None;
+        }).collect();
+        if lines.is_empty() {
+            return None;
+        } else {
+            return Some(lines.join("\n"));
+        }
+    }
+
+    fn apply_desc(expr: TokenStream2, desc: Option<&str>) -> TokenStream2 {
+        return match desc {
+            None => expr,
+            Some(d) => quote!{
+                (#expr).with_description(#d)
+            },
+        };
+    }
+
     let input = parse_macro_input!(input as DeriveInput);
     if let Some(err) = (|| -> Option<TokenStream2> {
+        fn check_field_attrs(field: &syn::Field) -> Option<TokenStream2> {
+            fn check_type(ty: &Type, in_option: bool) -> Option<syn::Error> {
+                let Type::Path(p) = ty else {
+                    return match ty {
+                        Type::Reference(r) => check_type(&r.elem, in_option),
+                        Type::Array(a) => check_type(&a.elem, false),
+                        Type::Slice(s) => check_type(&s.elem, false),
+                        Type::Paren(p) => check_type(&p.elem, in_option),
+                        Type::Group(g) => check_type(&g.elem, in_option),
+                        Type::Tuple(t) => t.elems.iter().find_map(|e| check_type(e, false)),
+                        _ => None,
+                    };
+                };
+                let Some(last) = p.path.segments.last() else {
+                    return None;
+                };
+                let name = last.ident.to_string();
+                let is_option = name == "Option";
+                let is_soption = name == "SOption";
+                if is_option && in_option {
+                    return Some(
+                        syn::Error::new_spanned(
+                            ty,
+                            "Option<Option<T>> is ambiguous in serde (None and Some(None) both serialize as null); use Option<SOption<T>> instead",
+                        ),
+                    );
+                }
+                if is_soption && !in_option {
+                    return Some(
+                        syn::Error::new_spanned(
+                            ty,
+                            "SOption<T> only has the right shape directly inside an Option (or another SOption); write Option<SOption<T>>",
+                        ),
+                    );
+                }
+                let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+                    return None;
+                };
+                let transparent = matches!(name.as_str(), "Box" | "Rc" | "Arc" | "Cow");
+                for arg in &args.args {
+                    if let syn::GenericArgument::Type(t) = arg {
+                        if let Some(e) = check_type(t, if transparent {
+                            in_option
+                        } else {
+                            is_option || is_soption
+                        }) {
+                            return Some(e);
+                        }
+                    }
+                }
+                return None;
+            }
+
+            if is_skipped(field) {
+                return None;
+            }
+            let target: &dyn quote::ToTokens = match &field.ident {
+                Some(i) => i,
+                None => &field.ty,
+            };
+            for key in [
+                "skip_serializing",
+                "skip_deserializing",
+                "flatten",
+                "with",
+                "serialize_with",
+                "deserialize_with",
+            ] {
+                if serde_has(&field.attrs, key) {
+                    return Some(
+                        syn::Error::new_spanned(
+                            target,
+                            format!(
+                                "Maskoidy does not support #[serde({})]: the serialized shape is not derivable from the field",
+                                key
+                            ),
+                        ).to_compile_error(),
+                    );
+                }
+            }
+            let is_option = match &field.ty {
+                Type::Path(p) => p.path.segments.last().map(|s| s.ident == "Option").unwrap_or(false),
+                _ => false,
+            };
+            if serde_has(&field.attrs, "skip_serializing_if") && !is_option {
+                return Some(
+                    syn::Error::new_spanned(
+                        target,
+                        "Maskoidy only supports #[serde(skip_serializing_if)] on Option fields, which may be omitted; other fields are required",
+                    ).to_compile_error(),
+                );
+            }
+            return check_type(&field.ty, false).map(|e| e.to_compile_error());
+        }
+
         for key in ["tag", "content", "untagged"] {
             if serde_has(&input.attrs, key) {
                 return Some(
@@ -381,204 +588,4 @@ pub fn derive_schematize(input: TokenStream) -> TokenStream {
             }
         }
     }.into();
-}
-
-fn extract_doc(attrs: &[Attribute]) -> Option<String> {
-    let lines: Vec<String> = attrs.iter().filter_map(|attr| {
-        if !attr.path().is_ident("doc") {
-            return None;
-        }
-        if let syn::Meta::NameValue(nv) = &attr.meta {
-            if let syn::Expr::Lit(expr_lit) = &nv.value {
-                if let syn::Lit::Str(s) = &expr_lit.lit {
-                    return Some(s.value().trim().to_string());
-                }
-            }
-        }
-        return None;
-    }).collect();
-    if lines.is_empty() {
-        return None;
-    } else {
-        return Some(lines.join("\n"));
-    }
-}
-
-fn field_key(field: &syn::Field, rule: RenameRule) -> String {
-    return serde_value(
-        &field.attrs,
-        "rename",
-    ).unwrap_or_else(|| rule.apply_to_field(&unraw(field.ident.as_ref().unwrap())));
-}
-
-fn is_skipped(field: &syn::Field) -> bool {
-    return serde_has(&field.attrs, "skip");
-}
-
-fn lit_str_value(tt: &TokenTree) -> Option<String> {
-    let TokenTree::Literal(l) = tt else {
-        return None;
-    };
-    let s = l.to_string();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        return Some(s[1 .. s.len() - 1].to_string());
-    }
-    return None;
-}
-
-fn rename_rule(attrs: &[Attribute], key: &str) -> RenameRule {
-    return serde_value(attrs, key).and_then(|s| Some(match s.as_str() {
-        "lowercase" => RenameRule::Lower,
-        "UPPERCASE" => RenameRule::Upper,
-        "PascalCase" => RenameRule::Pascal,
-        "camelCase" => RenameRule::Camel,
-        "snake_case" => RenameRule::Snake,
-        "SCREAMING_SNAKE_CASE" => RenameRule::ScreamingSnake,
-        "kebab-case" => RenameRule::Kebab,
-        "SCREAMING-KEBAB-CASE" => RenameRule::ScreamingKebab,
-        _ => return None,
-    })).unwrap_or(RenameRule::None);
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum RenameRule {
-    Camel,
-    Kebab,
-    Lower,
-    None,
-    Pascal,
-    ScreamingKebab,
-    ScreamingSnake,
-    Snake,
-    Upper,
-}
-
-impl RenameRule {
-    fn apply_to_field(&self, field: &str) -> String {
-        return match self {
-            RenameRule::None | RenameRule::Lower | RenameRule::Snake => field.to_string(),
-            RenameRule::Upper | RenameRule::ScreamingSnake => field.to_ascii_uppercase(),
-            RenameRule::Pascal => {
-                let mut out = String::new();
-                let mut capitalize = true;
-                for ch in field.chars() {
-                    if ch == '_' {
-                        capitalize = true;
-                    } else if capitalize {
-                        out.push(ch.to_ascii_uppercase());
-                        capitalize = false;
-                    } else {
-                        out.push(ch);
-                    }
-                }
-                out
-            },
-            RenameRule::Camel => {
-                let pascal = RenameRule::Pascal.apply_to_field(field);
-                pascal[..1].to_ascii_lowercase() + &pascal[1..]
-            },
-            RenameRule::Kebab => field.replace('_', "-"),
-            RenameRule::ScreamingKebab => field.to_ascii_uppercase().replace('_', "-"),
-        };
-    }
-
-    fn apply_to_variant(&self, variant: &str) -> String {
-        return match self {
-            RenameRule::None | RenameRule::Pascal => variant.to_string(),
-            RenameRule::Lower => variant.to_ascii_lowercase(),
-            RenameRule::Upper => variant.to_ascii_uppercase(),
-            RenameRule::Camel => variant[..1].to_ascii_lowercase() + &variant[1..],
-            RenameRule::Snake => {
-                let mut out = String::new();
-                for (i, ch) in variant.char_indices() {
-                    if i > 0 && ch.is_uppercase() {
-                        out.push('_');
-                    }
-                    out.extend(ch.to_lowercase());
-                }
-                out
-            },
-            RenameRule::ScreamingSnake => RenameRule::Snake.apply_to_variant(variant).to_ascii_uppercase(),
-            RenameRule::Kebab => RenameRule::Snake.apply_to_variant(variant).replace('_', "-"),
-            RenameRule::ScreamingKebab => RenameRule::ScreamingSnake.apply_to_variant(variant).replace('_', "-"),
-        };
-    }
-}
-
-fn serde_has(attrs: &[Attribute], key: &str) -> bool {
-    for attr in attrs {
-        if !attr.path().is_ident("serde") {
-            continue;
-        }
-        let syn::Meta::List(list) = &attr.meta else {
-            continue;
-        };
-        for tok in list.tokens.clone() {
-            if let TokenTree::Ident(ident) = tok {
-                if ident == key {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-fn serde_value(attrs: &[Attribute], key: &str) -> Option<String> {
-    for attr in attrs {
-        if !attr.path().is_ident("serde") {
-            continue;
-        }
-        let syn::Meta::List(list) = &attr.meta else {
-            continue;
-        };
-        let toks: Vec<TokenTree> = list.tokens.clone().into_iter().collect();
-        for (i, tok) in toks.iter().enumerate() {
-            let TokenTree::Ident(ident) = tok else {
-                continue;
-            };
-            if ident != key {
-                continue;
-            }
-            if let (Some(TokenTree::Punct(p)), Some(v)) = (toks.get(i + 1), toks.get(i + 2)) {
-                if p.as_char() == '=' {
-                    if let Some(s) = lit_str_value(v) {
-                        return Some(s);
-                    }
-                }
-            }
-            if let Some(TokenTree::Group(g)) = toks.get(i + 1) {
-                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                for want in ["serialize", "deserialize"] {
-                    for (j, t) in inner.iter().enumerate() {
-                        let TokenTree::Ident(id) = t else {
-                            continue;
-                        };
-                        if id != want {
-                            continue;
-                        }
-                        if let (Some(TokenTree::Punct(p)), Some(v)) = (inner.get(j + 1), inner.get(j + 2)) {
-                            if p.as_char() == '=' {
-                                if let Some(s) = lit_str_value(v) {
-                                    return Some(s);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return None;
-}
-
-fn type_to_maskoid(ty: &Type, schemask_path: &TokenStream2) -> TokenStream2 {
-    return quote!{
-        <#ty as #schemask_path:: Maskoidy >:: maskoid(seen, bindings)
-    };
-}
-
-fn unraw(ident: &syn::Ident) -> String {
-    let s = ident.to_string();
-    return s.strip_prefix("r#").unwrap_or(&s).to_string();
 }

@@ -8,8 +8,6 @@ mod other {
 use {
     schemask::{
         Maskoid,
-        MaskoidElement,
-        MaskoidRef,
         Maskoidy,
         Schemask,
         validate,
@@ -103,7 +101,7 @@ fn event_maskoid_is_tagged_union() {
     };
     assert!(u.variants.contains_key("Join"));
     assert!(u.variants.contains_key("Leave"));
-    assert!(matches!(&u.variants["Join"].maskoid, Maskoid:: Ref(MaskoidRef { name, .. }) if name == "Player"));
+    assert!(matches!(&u.variants["Join"].maskoid, Maskoid:: Ref(r) if r.name == "Player"));
     assert_eq!(u.variants["Join"].description.as_deref(), Some("A new player joined."));
     assert!(matches!(u.variants["Leave"].maskoid, Maskoid::String(_)));
     assert_eq!(u.variants["Leave"].description, None);
@@ -282,6 +280,7 @@ enum RenamedEvent {
 #[derive(Serialize, Deserialize, Maskoidy)]
 #[serde(rename_all = "snake_case", rename_all_fields = "kebab-case")]
 enum RenamedFields {
+    //# rust-ai-lint-skip
     SomeVariant {
         inner_field: String,
     },
@@ -349,10 +348,10 @@ fn soption_matches_nested_option_encoding() {
     let Maskoid::Record(r) = &v1.bindings["Nested"] else {
         panic!()
     };
-    let Maskoid::Option(MaskoidElement { element: inner, .. }) = &r.fields["v"].maskoid else {
+    let Maskoid::Option(el) = &r.fields["v"].maskoid else {
         panic!()
     };
-    assert!(matches!(inner.as_ref(), Maskoid::Option(_)));
+    assert!(matches!(el.element.as_ref(), Maskoid::Option(_)));
     for (value, expected) in [(Nested { v: None }, json!({
         "v": null
     })), (Nested { v: Some(SOption::None) }, json!({
@@ -430,10 +429,10 @@ fn tree_node_schemask_breaks_cycle() {
     assert!(r.fields.contains_key("children"));
 
     // children should be a list of Ref("TreeNode") — the cycle is broken
-    let Maskoid::List(MaskoidElement { element: inner, .. }) = &r.fields["children"].maskoid else {
+    let Maskoid::List(el) = &r.fields["children"].maskoid else {
         panic!("expected List")
     };
-    assert!(matches!(inner.as_ref(), Maskoid:: Ref(MaskoidRef { name, .. }) if name == "TreeNode"));
+    assert!(matches!(el.element.as_ref(), Maskoid:: Ref(r) if r.name == "TreeNode"));
     assert_eq!(s.default, Some("TreeNode".to_string()));
     let node = TreeNode {
         value: 1,
